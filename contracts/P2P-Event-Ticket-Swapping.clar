@@ -1,0 +1,220 @@
+(define-constant CONTRACT-OWNER tx-sender)
+(define-constant ERR-NOT-AUTHORIZED (err u100))
+(define-constant ERR-INVALID-EVENT (err u101))
+(define-constant ERR-INVALID-TICKET (err u102))
+(define-constant ERR-NOT-TICKET-OWNER (err u103))
+(define-constant ERR-EVENT-NOT-ACTIVE (err u104))
+(define-constant ERR-PRICE-TOO-HIGH (err u105))
+(define-constant ERR-TRANSFER-LIMIT-EXCEEDED (err u106))
+(define-constant ERR-INSUFFICIENT-PAYMENT (err u107))
+(define-constant ERR-EVENT-ENDED (err u108))
+(define-constant ERR-INVALID-PRICE (err u109))
+
+(define-data-var event-counter uint u0)
+(define-data-var ticket-counter uint u0)
+
+(define-map events 
+  uint 
+  {
+    creator: principal,
+    name: (string-ascii 50),
+    total-tickets: uint,
+    tickets-sold: uint,
+    base-price: uint,
+    max-resale-price: uint,
+    start-block: uint,
+    end-block: uint,
+    active: bool
+  }
+)
+
+(define-map tickets 
+  uint 
+  {
+    event-id: uint,
+    owner: principal,
+    original-price: uint,
+    current-price: uint,
+    transfer-count: uint,
+    is-for-sale: bool
+  }
+)
+
+(define-map user-transfers 
+  {user: principal, event: uint} 
+  uint
+)
+
+(define-map transfer-limits 
+  uint 
+  uint
+)
+
+(define-read-only (get-event (event-id uint))
+  (map-get? events event-id)
+)
+
+(define-read-only (get-ticket (ticket-id uint))
+  (map-get? tickets ticket-id)
+)
+
+(define-read-only (get-user-transfer-count (user principal) (event-id uint))
+  (default-to u0 (map-get? user-transfers {user: user, event: event-id}))
+)
+
+(define-read-only (get-transfer-limit (event-id uint))
+  (default-to u3 (map-get? transfer-limits event-id))
+)
+
+(define-read-only (get-event-counter)
+  (var-get event-counter)
+)
+
+(define-read-only (get-ticket-counter)
+  (var-get ticket-counter)
+)
+
+(define-read-only (is-event-active (event-id uint))
+  (match (map-get? events event-id)
+    event-data 
+    (and 
+      (get active event-data)
+      (>= stacks-block-height (get start-block event-data))
+      (< stacks-block-height (get end-block event-data))
+    )
+    false
+  )
+)
+
+(define-public (create-event 
+  (name (string-ascii 50)) 
+  (total-tickets uint) 
+  (base-price uint) 
+  (max-resale-price uint)
+  (start-block uint) 
+  (end-block uint)
+)
+  (let ((event-id (+ (var-get event-counter) u1)))
+    (asserts! (> total-tickets u0) ERR-INVALID-EVENT)
+    (asserts! (> base-price u0) ERR-INVALID-PRICE)
+    (asserts! (>= max-resale-price base-price) ERR-INVALID-PRICE)
+    (asserts! (> end-block start-block) ERR-INVALID-EVENT)
+    (asserts! (> end-block stacks-block-height) ERR-INVALID-EVENT)
+    
+    (map-set events event-id {
+      creator: tx-sender,
+      name: name,
+      total-tickets: total-tickets,
+      tickets-sold: u0,
+      base-price: base-price,
+      max-resale-price: max-resale-price,
+      start-block: start-block,
+      end-block: end-block,
+      active: true
+    })
+    
+    (map-set transfer-limits event-id u3)
+    (var-set event-counter event-id)
+    (ok event-id)
+  )
+)
+
+(define-public (buy-ticket (event-id uint))
+  (let (
+    (event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT))
+    (ticket-id (+ (var-get ticket-counter) u1))
+    (base-price (get base-price event-data))
+  )
+    (asserts! (is-event-active event-id) ERR-EVENT-NOT-ACTIVE)
+    (asserts! (< (get tickets-sold event-data) (get total-tickets event-data)) ERR-INVALID-TICKET)
+    
+    (try! (stx-transfer? base-price tx-sender (get creator event-data)))
+    
+    (map-set tickets ticket-id {
+      event-id: event-id,
+      owner: tx-sender,
+      original-price: base-price,
+      current-price: base-price,
+      transfer-count: u0,
+      is-for-sale: false
+    })
+    
+    (map-set events event-id 
+      (merge event-data {tickets-sold: (+ (get tickets-sold event-data) u1)})
+    )
+    
+    (var-set ticket-counter ticket-id)
+    (ok ticket-id)
+  )
+)
+
+(define-public (list-ticket-for-sale (ticket-id uint) (price uint))
+  (let ((ticket-data (unwrap! (map-get? tickets ticket-id) ERR-INVALID-TICKET)))
+    (asserts! (is-eq (get owner ticket-data) tx-sender) ERR-NOT-TICKET-OWNER)
+    (let ((event-data (unwrap! (map-get? events (get event-id ticket-data)) ERR-INVALID-EVENT)))
+      (asserts! (is-event-active (get event-id ticket-data)) ERR-EVENT-NOT-ACTIVE)
+      (asserts! (<= price (get max-resale-price event-data)) ERR-PRICE-TOO-HIGH)
+      (asserts! (> price u0) ERR-INVALID-PRICE)
+      
+      (map-set tickets ticket-id 
+        (merge ticket-data {current-price: price, is-for-sale: true})
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (buy-resale-ticket (ticket-id uint))
+  (let (
+    (ticket-data (unwrap! (map-get? tickets ticket-id) ERR-INVALID-TICKET))
+    (seller (get owner ticket-data))
+    (price (get current-price ticket-data))
+  )
+    (asserts! (get is-for-sale ticket-data) ERR-INVALID-TICKET)
+    (asserts! (is-event-active (get event-id ticket-data)) ERR-EVENT-NOT-ACTIVE)
+    (asserts! (not (is-eq tx-sender seller)) ERR-NOT-AUTHORIZED)
+    
+    (let (
+      (transfer-count (get-user-transfer-count tx-sender (get event-id ticket-data)))
+      (transfer-limit (get-transfer-limit (get event-id ticket-data)))
+    )
+      (asserts! (< transfer-count transfer-limit) ERR-TRANSFER-LIMIT-EXCEEDED)
+      
+      (try! (stx-transfer? price tx-sender seller))
+      
+      (map-set tickets ticket-id 
+        (merge ticket-data {
+          owner: tx-sender,
+          transfer-count: (+ (get transfer-count ticket-data) u1),
+          is-for-sale: false
+        })
+      )
+      
+      (map-set user-transfers 
+        {user: tx-sender, event: (get event-id ticket-data)} 
+        (+ transfer-count u1)
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+(define-public (set-transfer-limit (event-id uint) (limit uint))
+  (let ((event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT)))
+    (asserts! (is-eq tx-sender (get creator event-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (> limit u0) ERR-INVALID-EVENT)
+    
+    (map-set transfer-limits event-id limit)
+    (ok true)
+  )
+)
+
+(define-public (end-event (event-id uint))
+  (let ((event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT)))
+    (asserts! (is-eq tx-sender (get creator event-data)) ERR-NOT-AUTHORIZED)
+    
+    (map-set events event-id (merge event-data {active: false}))
+    (ok true)
+  )
+)
