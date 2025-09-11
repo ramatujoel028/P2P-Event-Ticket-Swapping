@@ -218,3 +218,110 @@
     (ok true)
   )
 )
+
+
+(define-constant ERR-REFUND-WINDOW-CLOSED (err u110))
+(define-constant ERR-REFUND-ALREADY-REQUESTED (err u111))
+(define-constant ERR-NO-ESCROW-BALANCE (err u112))
+(define-constant ERR-REFUND-NOT-REQUESTED (err u113))
+
+(define-map escrow-balances
+  uint
+  {holder: principal, amount: uint, refund-requested: bool, refund-deadline: uint}
+)
+
+(define-map event-refund-policies
+  uint
+  {refundable: bool, refund-window: uint}
+)
+
+(define-read-only (get-escrow-balance (ticket-id uint))
+  (map-get? escrow-balances ticket-id)
+)
+
+(define-read-only (get-refund-policy (event-id uint))
+  (map-get? event-refund-policies event-id)
+)
+
+(define-public (set-refund-policy (event-id uint) (refundable bool) (refund-window uint))
+  (let ((event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT)))
+    (asserts! (is-eq tx-sender (get creator event-data)) ERR-NOT-AUTHORIZED)
+    (map-set event-refund-policies event-id {refundable: refundable, refund-window: refund-window})
+    (ok true)
+  )
+)
+
+(define-public (buy-refundable-ticket (event-id uint))
+  (let (
+    (event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT))
+    (refund-policy (unwrap! (map-get? event-refund-policies event-id) ERR-INVALID-EVENT))
+    (ticket-id (+ (var-get ticket-counter) u1))
+    (base-price (get base-price event-data))
+  )
+    (asserts! (get refundable refund-policy) ERR-INVALID-EVENT)
+    (asserts! (is-event-active event-id) ERR-EVENT-NOT-ACTIVE)
+    (asserts! (< (get tickets-sold event-data) (get total-tickets event-data)) ERR-INVALID-TICKET)
+    
+    (map-set tickets ticket-id {
+      event-id: event-id,
+      owner: tx-sender,
+      original-price: base-price,
+      current-price: base-price,
+      transfer-count: u0,
+      is-for-sale: false
+    })
+    
+    (map-set escrow-balances ticket-id {
+      holder: tx-sender,
+      amount: base-price,
+      refund-requested: false,
+      refund-deadline: (+ stacks-block-height (get refund-window refund-policy))
+    })
+    
+    (map-set events event-id 
+      (merge event-data {tickets-sold: (+ (get tickets-sold event-data) u1)})
+    )
+    
+    (var-set ticket-counter ticket-id)
+    (ok ticket-id)
+  )
+)
+
+(define-public (request-refund (ticket-id uint))
+  (let (
+    (ticket-data (unwrap! (map-get? tickets ticket-id) ERR-INVALID-TICKET))
+    (escrow-data (unwrap! (map-get? escrow-balances ticket-id) ERR-NO-ESCROW-BALANCE))
+  )
+    (asserts! (is-eq (get owner ticket-data) tx-sender) ERR-NOT-TICKET-OWNER)
+    (asserts! (not (get refund-requested escrow-data)) ERR-REFUND-ALREADY-REQUESTED)
+    (asserts! (< stacks-block-height (get refund-deadline escrow-data)) ERR-REFUND-WINDOW-CLOSED)
+    
+    (map-set escrow-balances ticket-id (merge escrow-data {refund-requested: true}))
+    (ok true)
+  )
+)
+
+(define-public (process-refund (ticket-id uint) (approve bool))
+  (let (
+    (ticket-data (unwrap! (map-get? tickets ticket-id) ERR-INVALID-TICKET))
+    (event-data (unwrap! (map-get? events (get event-id ticket-data)) ERR-INVALID-EVENT))
+    (escrow-data (unwrap! (map-get? escrow-balances ticket-id) ERR-NO-ESCROW-BALANCE))
+  )
+    (asserts! (is-eq tx-sender (get creator event-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (get refund-requested escrow-data) ERR-REFUND-NOT-REQUESTED)
+    
+    (if approve
+      (begin
+        (try! (stx-transfer? (get amount escrow-data) tx-sender (get holder escrow-data)))
+        (map-delete escrow-balances ticket-id)
+        (map-delete tickets ticket-id)
+        (ok true)
+      )
+      (begin
+        (try! (stx-transfer? (get amount escrow-data) tx-sender (get creator event-data)))
+        (map-delete escrow-balances ticket-id)
+        (ok false)
+      )
+    )
+  )
+)
