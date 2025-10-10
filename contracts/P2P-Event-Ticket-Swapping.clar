@@ -10,6 +10,10 @@
 (define-constant ERR-EVENT-ENDED (err u108))
 (define-constant ERR-INVALID-PRICE (err u109))
 
+(define-constant ERR-BUNDLE-NOT-AVAILABLE (err u114))
+(define-constant ERR-INVALID-BUNDLE-SIZE (err u115))
+(define-constant ERR-BUNDLE-LIMIT-EXCEEDED (err u116))
+
 (define-data-var event-counter uint u0)
 (define-data-var ticket-counter uint u0)
 
@@ -322,6 +326,72 @@
         (map-delete escrow-balances ticket-id)
         (ok false)
       )
+    )
+  )
+)
+
+(define-map ticket-bundles
+  uint
+  {bundle-size: uint, discount-percent: uint, max-per-user: uint, active: bool}
+)
+
+(define-map user-bundle-purchases
+  {user: principal, event: uint}
+  uint
+)
+
+(define-read-only (get-bundle-config (event-id uint))
+  (map-get? ticket-bundles event-id)
+)
+
+(define-read-only (get-user-bundle-count (user principal) (event-id uint))
+  (default-to u0 (map-get? user-bundle-purchases {user: user, event: event-id}))
+)
+
+(define-public (create-bundle (event-id uint) (bundle-size uint) (discount-percent uint) (max-per-user uint))
+  (let ((event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT)))
+    (asserts! (is-eq tx-sender (get creator event-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (and (>= bundle-size u2) (<= bundle-size u10)) ERR-INVALID-BUNDLE-SIZE)
+    (asserts! (<= discount-percent u50) ERR-INVALID-PRICE)
+    (asserts! (> max-per-user u0) ERR-INVALID-EVENT)
+    
+    (map-set ticket-bundles event-id {
+      bundle-size: bundle-size,
+      discount-percent: discount-percent,
+      max-per-user: max-per-user,
+      active: true
+    })
+    (ok true)
+  )
+)
+
+(define-public (buy-bundle (event-id uint))
+  (let (
+    (event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT))
+    (bundle-config (unwrap! (map-get? ticket-bundles event-id) ERR-BUNDLE-NOT-AVAILABLE))
+    (base-price (get base-price event-data))
+    (bundle-size (get bundle-size bundle-config))
+    (discount (get discount-percent bundle-config))
+    (user-bundles (get-user-bundle-count tx-sender event-id))
+  )
+    (asserts! (get active bundle-config) ERR-BUNDLE-NOT-AVAILABLE)
+    (asserts! (is-event-active event-id) ERR-EVENT-NOT-ACTIVE)
+    (asserts! (< user-bundles (get max-per-user bundle-config)) ERR-BUNDLE-LIMIT-EXCEEDED)
+    (asserts! (<= (+ (get tickets-sold event-data) bundle-size) (get total-tickets event-data)) ERR-INVALID-TICKET)
+    
+    (let ((bundle-price (/ (* (* base-price bundle-size) (- u100 discount)) u100)))
+      (try! (stx-transfer? bundle-price tx-sender (get creator event-data)))
+      
+      (map-set events event-id 
+        (merge event-data {tickets-sold: (+ (get tickets-sold event-data) bundle-size)})
+      )
+      
+      (map-set user-bundle-purchases 
+        {user: tx-sender, event: event-id} 
+        (+ user-bundles u1)
+      )
+      
+      (ok bundle-size)
     )
   )
 )
