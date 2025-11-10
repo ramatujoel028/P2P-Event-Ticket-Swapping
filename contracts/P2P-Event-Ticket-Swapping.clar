@@ -14,6 +14,12 @@
 (define-constant ERR-INVALID-BUNDLE-SIZE (err u115))
 (define-constant ERR-BUNDLE-LIMIT-EXCEEDED (err u116))
 
+(define-constant ERR-RESERVATION-EXPIRED (err u117))
+(define-constant ERR-RESERVATION-NOT-FOUND (err u118))
+(define-constant ERR-TICKET-RESERVED (err u119))
+(define-constant ERR-NOT-RESERVER (err u120))
+(define-constant ERR-INVALID-RESERVATION-WINDOW (err u121))
+
 (define-data-var event-counter uint u0)
 (define-data-var ticket-counter uint u0)
 
@@ -393,5 +399,100 @@
       
       (ok bundle-size)
     )
+  )
+)
+
+
+(define-map ticket-reservations
+  uint
+  {reserver: principal, expiry-block: uint}
+)
+
+(define-map event-reservation-policies
+  uint
+  {enabled: bool, reservation-blocks: uint}
+)
+
+(define-read-only (get-reservation (ticket-id uint))
+  (map-get? ticket-reservations ticket-id)
+)
+
+(define-read-only (get-reservation-policy (event-id uint))
+  (map-get? event-reservation-policies event-id)
+)
+
+(define-read-only (is-reservation-valid (ticket-id uint))
+  (match (map-get? ticket-reservations ticket-id)
+    reservation (< stacks-block-height (get expiry-block reservation))
+    false
+  )
+)
+
+(define-public (set-reservation-policy (event-id uint) (enabled bool) (reservation-blocks uint))
+  (let ((event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT)))
+    (asserts! (is-eq tx-sender (get creator event-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (or (not enabled) (> reservation-blocks u0)) ERR-INVALID-RESERVATION-WINDOW)
+    (map-set event-reservation-policies event-id {enabled: enabled, reservation-blocks: reservation-blocks})
+    (ok true)
+  )
+)
+
+(define-public (reserve-ticket (event-id uint))
+  (let (
+    (event-data (unwrap! (map-get? events event-id) ERR-INVALID-EVENT))
+    (policy (unwrap! (map-get? event-reservation-policies event-id) ERR-INVALID-EVENT))
+    (ticket-id (+ (var-get ticket-counter) u1))
+  )
+    (asserts! (get enabled policy) ERR-INVALID-EVENT)
+    (asserts! (is-event-active event-id) ERR-EVENT-NOT-ACTIVE)
+    (asserts! (< (get tickets-sold event-data) (get total-tickets event-data)) ERR-INVALID-TICKET)
+    
+    (map-set tickets ticket-id {
+      event-id: event-id,
+      owner: CONTRACT-OWNER,
+      original-price: (get base-price event-data),
+      current-price: (get base-price event-data),
+      transfer-count: u0,
+      is-for-sale: false
+    })
+    
+    (map-set ticket-reservations ticket-id {
+      reserver: tx-sender,
+      expiry-block: (+ stacks-block-height (get reservation-blocks policy))
+    })
+    
+    (var-set ticket-counter ticket-id)
+    (ok ticket-id)
+  )
+)
+
+(define-public (complete-reservation (ticket-id uint))
+  (let (
+    (reservation (unwrap! (map-get? ticket-reservations ticket-id) ERR-RESERVATION-NOT-FOUND))
+    (ticket-data (unwrap! (map-get? tickets ticket-id) ERR-INVALID-TICKET))
+    (event-data (unwrap! (map-get? events (get event-id ticket-data)) ERR-INVALID-EVENT))
+  )
+    (asserts! (is-eq tx-sender (get reserver reservation)) ERR-NOT-RESERVER)
+    (asserts! (< stacks-block-height (get expiry-block reservation)) ERR-RESERVATION-EXPIRED)
+    
+    (try! (stx-transfer? (get original-price ticket-data) tx-sender (get creator event-data)))
+    
+    (map-set tickets ticket-id (merge ticket-data {owner: tx-sender}))
+    (map-set events (get event-id ticket-data) 
+      (merge event-data {tickets-sold: (+ (get tickets-sold event-data) u1)})
+    )
+    (map-delete ticket-reservations ticket-id)
+    (ok true)
+  )
+)
+
+(define-public (cancel-reservation (ticket-id uint))
+  (let (
+    (reservation (unwrap! (map-get? ticket-reservations ticket-id) ERR-RESERVATION-NOT-FOUND))
+  )
+    (asserts! (is-eq tx-sender (get reserver reservation)) ERR-NOT-RESERVER)
+    (map-delete ticket-reservations ticket-id)
+    (map-delete tickets ticket-id)
+    (ok true)
   )
 )
